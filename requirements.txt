@@ -1,0 +1,14 @@
+# Telegram Bot LEORA — зависимости
+
+# Telegram
+aiogram==3.14.0
+
+# Database
+SQLAlchemy==2.0.36
+aiosqlite>=0.20.0
+
+# Configuration
+pydantic-settings>=2.0.0
+
+# Scheduler
+APScheduler==3.10.4

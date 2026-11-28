@@ -1,0 +1,23 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(mkdir *)",
+      "Bash(copy *)",
+      "Bash(python *)",
+      "Bash(pip install *)",
+      "Bash(dir)",
+      "Bash(type *)",
+      "Bash(pip show *)",
+      "Bash(tar *)",
+      "Bash(7z *)",
+      "Bash(powershell *)",
+      "Bash(del *)",
+      "Bash(timeout *)",
+      "Bash(taskkill *)",
+      "Bash(git init)",
+      "Bash(git remote *)",
+      "Bash(git add *)"
+    ]
+  },
+  "$version": 3
+}
