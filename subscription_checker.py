@@ -66,16 +66,9 @@ async def _check_single_control(ctrl: SubscriptionControl, session, bot: Bot) ->
                 source_key=f"freeze_sub:{ctrl.id}",
             )
 
-            await update_campaign_budget(
-                session, ctrl.campaign_id, "budget_used",
-                -ctrl.reward_amount,
-                source_key=f"camp_budget_freeze:{ctrl.id}",
-            )
-            await update_campaign_budget(
-                session, ctrl.campaign_id, "budget_refunded",
-                ctrl.reward_amount,
-                source_key=f"camp_budget_refund_freeze:{ctrl.id}",
-            )
+            # FREEZE не трогает budget кампании — это заморозка вознаграждения,
+            # а не фактическое изменение бюджета. Изменение budget_used/budget_refunded
+            # при FREEZE приводило к удвоению при формуле total - (used - refunded).
 
             try:
                 camp_result = await session.execute(
@@ -134,16 +127,7 @@ async def _check_single_control(ctrl: SubscriptionControl, session, bot: Bot) ->
                 source_key=f"unfreeze_sub:{ctrl.id}",
             )
 
-            await update_campaign_budget(
-                session, ctrl.campaign_id, "budget_used",
-                ctrl.reward_amount,
-                source_key=f"camp_budget_unfreeze:{ctrl.id}",
-            )
-            await update_campaign_budget(
-                session, ctrl.campaign_id, "budget_refunded",
-                -ctrl.reward_amount,
-                source_key=f"camp_budget_refund_unfreeze:{ctrl.id}",
-            )
+            # UNFREEZE не трогает budget кампании — аналогично FREEZE.
 
             ctrl.control_expires_at = now + timedelta(days=7)
 
@@ -164,7 +148,7 @@ async def _check_single_control(ctrl: SubscriptionControl, session, bot: Bot) ->
             logger.info(f"Восстановление {'буста' if is_boost else 'подписки'} пользователя {ctrl.user_id} (ctrl {ctrl.id})")
 
         elif now > ctrl.recovery_deadline:
-            # REVOKE: balance не уйдёт в минус благодаря func.greatest(0, ...) в utils.py
+            # REVOKE: balance не уйдёт в минус благодаря clamp до 0 в update_balance() (utils.py)
             await update_balance(
                 session, ctrl.user_id, ctrl.reward_amount,
                 OperationType.REVOKE,

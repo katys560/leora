@@ -84,4 +84,12 @@ async def init_db():
                 "ALTER TABLE campaigns ADD COLUMN bot_type TEXT"
             ))
 
+        # star_payments: добавляем telegram_payment_id если нет (ТЗ §2.3 — заказ ДО счёта)
+        result = await conn.execute(text("PRAGMA table_info(star_payments)"))
+        columns = [row[1] for row in result.fetchall()]
+        if "telegram_payment_id" not in columns:
+            await conn.execute(text(
+                "ALTER TABLE star_payments ADD COLUMN telegram_payment_id TEXT"
+            ))
+
         await conn.commit()

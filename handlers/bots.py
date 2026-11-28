@@ -51,11 +51,13 @@ async def _render_bots_page(callback: CallbackQuery, state: FSMContext, bot_type
     user_id = callback.from_user.id
 
     # Execution subquery filter — skip campaigns user already started
+    # Включая APPROVED — пользователь не видит выполненные задания (ТЗ §3.4)
     pending_statuses = [
         "pending",
         "waiting_screenshot",
         "waiting_approval",
         "in_progress",
+        "approved",
     ]
 
     subq = (
@@ -187,6 +189,11 @@ async def cb_bot_check(callback: CallbackQuery, state: FSMContext):
             await callback.answer(TEXT_NO_OWN_JOBS)
             return
 
+        # ТЗ §3.2: проверка наличия свободных мест перед принятием выполнения
+        if campaign.completed_count >= campaign.total_count:
+            await callback.answer("Задание уже выполнено полностью. Свободных мест нет.", show_alert=True)
+            return
+
         existing = await session.execute(
             select(Execution).where(
                 and_(
@@ -253,6 +260,12 @@ async def msg_bot_screenshot(message: Message, state: FSMContext):
         user_id = message.from_user.id
         if campaign.owner_id == user_id:
             await message.answer(TEXT_NO_OWN_JOBS)
+            await state.clear()
+            return
+
+        # ТЗ §3.2: проверка наличия свободных мест перед принятием выполнения
+        if campaign.completed_count >= campaign.total_count:
+            await message.answer("Задание уже выполнено полностью. Свободных мест нет.")
             await state.clear()
             return
 

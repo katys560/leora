@@ -5,7 +5,7 @@ import hashlib
 from datetime import datetime, timezone
 from typing import Literal
 
-from sqlalchemy import select, update, text, and_, func
+from sqlalchemy import select, update, text, and_, func, case
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
@@ -265,15 +265,25 @@ async def update_balance(
         session.add(user)
         await session.flush()
 
-    # === REVOKE: balance -= abs(amount), но не ниже 0 (защита от отрицательного баланса) ===
+    # === Вспомогательная функция: clamp до 0 для SQLite-совместимости ===
+    # func.greatest() не поддерживается стандартным SQLite (только PostgreSQL).
+    # Используем case() — работает во всех диалектах SQLAlchemy.
+    def _safe_subtract(field, amount):
+        """field - amount, но не меньше 0."""
+        return case(
+            (field - amount >= 0, field - amount),
+            else_=0,
+        )
+
+    # === REVOKE: balance -= abs(amount), но не ниже 0 ===
     if op_type == OperationType.REVOKE:
         abs_amount = abs(amount)
         await session.execute(
             update(User)
             .where(User.id == user_id)
             .values(**{
-                _BALANCE_FIELD_MAP["balance"]: func.greatest(
-                    0, _BALANCE_FIELD_MAP["balance"] - abs_amount
+                _BALANCE_FIELD_MAP["balance"]: _safe_subtract(
+                    _BALANCE_FIELD_MAP["balance"], abs_amount
                 )
             })
         )
@@ -286,19 +296,32 @@ async def update_balance(
             if from_field and to_field:
                 # Перемещение между балансами: from -= amount, to += abs(amount)
                 # amount положительный для FREEZE/RESERVE
-                # FREEZE: не замораживать больше, чем есть доступного баланса (防止 отрицательный баланс)
                 abs_amount = abs(amount)
                 if op_type == OperationType.FREEZE:
+                    # FREEZE: не замораживать больше, чем есть на balance
                     await session.execute(
                         update(User)
                         .where(User.id == user_id)
                         .values(**{
-                            _BALANCE_FIELD_MAP[from_field]: func.greatest(
-                                0, _BALANCE_FIELD_MAP[from_field] - abs_amount
+                            _BALANCE_FIELD_MAP[from_field]: _safe_subtract(
+                                _BALANCE_FIELD_MAP[from_field], abs_amount
+                            )
+                        })
+                    )
+                elif op_type == OperationType.RESERVE:
+                    # RESERVE: аналогично FREEZE, не опускаем ниже 0
+                    await session.execute(
+                        update(User)
+                        .where(User.id == user_id)
+                        .values(**{
+                            _BALANCE_FIELD_MAP[from_field]: _safe_subtract(
+                                _BALANCE_FIELD_MAP[from_field], abs_amount
                             )
                         })
                     )
                 else:
+                    # UNRESERVE, UNFREEZE — перемещение без защиты от минуса
+                    # (размораживаем/возвращаем то, что было зарезервировано)
                     await session.execute(
                         update(User)
                         .where(User.id == user_id)

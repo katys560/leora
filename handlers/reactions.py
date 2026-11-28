@@ -48,11 +48,13 @@ async def _render_reactions_page(callback: CallbackQuery, state: FSMContext, pag
     user_id = callback.from_user.id
 
     # Execution subquery filter — skip campaigns user already started
+    # Включая APPROVED — пользователь не видит выполненные задания (ТЗ §3.4)
     pending_statuses = [
         "pending",
         "waiting_screenshot",
         "waiting_approval",
         "in_progress",
+        "approved",
     ]
 
     subq = (
@@ -109,7 +111,7 @@ async def _render_reactions_page(callback: CallbackQuery, state: FSMContext, pag
             username = c.target_chat_username or chat_title.lstrip("@")
             link = f"https://t.me/{username}"
 
-            # Определяем тип: группа → авто, канал → скриншот
+            # Определяем тип: группа или супергруппа → авто, канал → скриншот
             # API-вызов на каждую кампанию дорог — используем кэш
             cache_key = c.target_chat_id
             if cache_key not in _chat_type_cache:
@@ -119,7 +121,7 @@ async def _render_reactions_page(callback: CallbackQuery, state: FSMContext, pag
                 except Exception:
                     # Не смогли определить → скриншот (безопасный fallback)
                     _chat_type_cache[cache_key] = "channel"
-            has_auto = _chat_type_cache[cache_key] == "group"
+            has_auto = _chat_type_cache[cache_key] in ("group", "supergroup")
 
             if has_auto:
                 kb_builder.button(text=f"A · {c.reward_per_execution} L", url=link)
@@ -139,23 +141,25 @@ async def _render_reactions_page(callback: CallbackQuery, state: FSMContext, pag
 
         kb_builder.row([InlineKeyboardButton(text="К категориям", callback_data="earn_back:reactions")])
 
-        # Текст: показываем информацию о первом задании (как и раньше)
-        first = display[0]
-        first_chat_title = first.target_chat_title or f"#{first.target_chat_id}"
-        msg_text = f"Реакции\nЧат: {first_chat_title}\nНаграда: {first.reward_per_execution} L"
-        # Определяем тип для первого элемента (для текста)
-        first_cache_key = first.target_chat_id
-        if first_cache_key not in _chat_type_cache:
-            try:
-                chat_member = await bot.get_chat(first_cache_key)
-                _chat_type_cache[first_cache_key] = chat_member.type
-            except Exception:
-                _chat_type_cache[first_cache_key] = "channel"
-        first_has_auto = _chat_type_cache[first_cache_key] == "group"
-        if first_has_auto:
-            msg_text += f"\nДопустимые реакции: {first.reactions}"
+        # Текст: показываем информацию О КАЖДОМ задании (ТЗ §3.1 пункт 5)
+        msg_text = "Реакции\n\n"
+        for idx, c in enumerate(display, 1):
+            chat_title = c.target_chat_title or f"#{c.target_chat_id}"
+            task_text = f"{idx}. {chat_title} — {c.reward_per_execution} L"
+            cache_key = c.target_chat_id
+            if cache_key not in _chat_type_cache:
+                try:
+                    chat_member = await bot.get_chat(cache_key)
+                    _chat_type_cache[cache_key] = chat_member.type
+                except Exception:
+                    _chat_type_cache[cache_key] = "channel"
+            task_has_auto = _chat_type_cache[cache_key] in ("group", "supergroup")
+            if task_has_auto:
+                msg_text += f"   (авто) допустимые: {c.reactions}\n"
+            else:
+                msg_text += f"   (скриншот)\n"
 
-        await state.update_data(campaign_id=first.id, has_auto=first_has_auto, page=page)
+        await state.update_data(page=page)
         await callback.message.edit_text(
             msg_text,
             reply_markup=kb_builder.as_markup(),
@@ -193,6 +197,7 @@ async def cb_reaction_auto(callback: CallbackQuery, state: FSMContext):
     from database import Session
     from models import Campaign, Execution, ExecutionStatus
     from main import bot
+    import utils
 
     parts = callback.data.split(":")
     campaign_id = int(parts[1])
@@ -211,6 +216,11 @@ async def cb_reaction_auto(callback: CallbackQuery, state: FSMContext):
 
         if campaign.owner_id == user_id:
             await callback.answer(TEXT_NO_OWN_JOBS)
+            return
+
+        # ТЗ §3.2: проверка наличия свободных мест перед принятием выполнения
+        if campaign.completed_count >= campaign.total_count:
+            await callback.answer("Задание уже выполнено полностью. Свободных мест нет.", show_alert=True)
             return
 
         existing = await session.execute(
@@ -233,6 +243,14 @@ async def cb_reaction_auto(callback: CallbackQuery, state: FSMContext):
             started_at=datetime.now(timezone.utc),
         )
         session.add(execution)
+
+        # Резервируем бюджет кампании при начале выполнения (АТОМАРНО с commit)
+        await utils.update_campaign_budget(
+            session, campaign_id, "budget_used",
+            campaign.reward_per_execution,
+            source_key=f"reaction_reserve:{campaign_id}:{user_id}",
+        )
+
         try:
             await session.flush()
             await session.commit()
@@ -240,13 +258,6 @@ async def cb_reaction_auto(callback: CallbackQuery, state: FSMContext):
             await session.rollback()
             await callback.answer("Вы уже выполняете это задание. Дождитесь завершения.", show_alert=True)
             return
-
-        # Резервируем бюджет кампании при начале выполнения (автоматически)
-        await utils.update_campaign_budget(
-            session, campaign_id, "budget_used",
-            campaign.reward_per_execution,
-            source_key=f"reaction_reserve:{campaign_id}:{user_id}",
-        )
 
         await callback.answer(
             TEXT_AUTO_WAITING,
@@ -316,6 +327,12 @@ async def msg_reaction_screenshot(message: Message, state: FSMContext):
             await state.clear()
             return
 
+        # ТЗ §3.2: проверка наличия свободных мест перед принятием выполнения
+        if campaign.completed_count >= campaign.total_count:
+            await message.answer("Задание уже выполнено полностью. Свободных мест нет.")
+            await state.clear()
+            return
+
         existing = await session.execute(
             select(Execution).where(
                 and_(
@@ -324,6 +341,8 @@ async def msg_reaction_screenshot(message: Message, state: FSMContext):
                     Execution.status.in_([
                         ExecutionStatus.WAITING_APPROVAL,
                         ExecutionStatus.WAITING_SCREENSHOT,
+                        ExecutionStatus.IN_PROGRESS,
+                        ExecutionStatus.APPROVED,
                     ]),
                 )
             )

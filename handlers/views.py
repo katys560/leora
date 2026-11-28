@@ -36,11 +36,13 @@ async def _render_views_page(callback: CallbackQuery, state: FSMContext, page: i
     user_id = callback.from_user.id
 
     # Pending statuses for Execution subquery — filter out campaigns user already started
+    # Включая APPROVED — пользователь не видит выполненные задания (ТЗ §3.4)
     pending_statuses = [
         "pending",
         "waiting_screenshot",
         "waiting_approval",
         "in_progress",
+        "approved",
     ]
 
     subq = (
@@ -206,8 +208,15 @@ async def msg_screenshot_views(message: Message, state: FSMContext):
             await state.clear()
             return
 
+        # ТЗ §3.2: проверка наличия свободных мест перед принятием выполнения
+        if campaign.completed_count >= campaign.total_count:
+            await message.answer("Задание уже выполнено полностью. Свободных мест нет.")
+            await state.clear()
+            return
+
         # === ЗАЩИТА: проверка на существующее ожидающее выполнение ===
         # Исключаем повторную отправку скриншотов и несколько заявок на одно задание
+        # Включая APPROVED — чтобы нельзя было отправить скриншот после уже одобренного выполнения
         existing = await session.execute(
             select(Execution).where(
                 and_(
@@ -217,6 +226,7 @@ async def msg_screenshot_views(message: Message, state: FSMContext):
                         ExecutionStatus.WAITING_SCREENSHOT,
                         ExecutionStatus.WAITING_APPROVAL,
                         ExecutionStatus.IN_PROGRESS,
+                        ExecutionStatus.APPROVED,
                     ]),
                 )
             )

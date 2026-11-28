@@ -130,15 +130,22 @@ def get_bot_keyboard(bot_type: str) -> InlineKeyboardMarkup:
 def get_campaign_management_keyboard(
     campaign_id: int,
     has_executions: bool = False,
-    status: str = "active",
+    status: str = "Активно",
 ) -> InlineKeyboardMarkup:
-    pause_text = "Пауза" if status == "active" else "Продолжить"
-    buttons = [
-        [InlineKeyboardButton(text="Редактировать", callback_data=f"edit_campaign:{campaign_id}")],
+    # status — это значение CampaignStatus.value: "Активно" / "На паузе"
+    pause_text = "Пауза" if status == "Активно" else "Продолжить"
+    
+    buttons = []
+    # Если есть выполнения — редактирование запрещено (ТЗ §4.3)
+    if not has_executions:
+        buttons.append([InlineKeyboardButton(text="Редактировать", callback_data=f"edit_campaign:{campaign_id}")])
+    else:
+        buttons.append([InlineKeyboardButton(text="Редактировать ⛔", callback_data=f"edit_campaign:{campaign_id}", disabled=True)])
+    buttons.extend([
         [InlineKeyboardButton(text=pause_text, callback_data=f"pause_campaign:{campaign_id}")],
         [InlineKeyboardButton(text="Удалить", callback_data=f"delete_campaign:{campaign_id}")],
         [InlineKeyboardButton(text="Назад к моим заданиям", callback_data="my_campaigns")],
-    ]
+    ])
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 

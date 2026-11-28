@@ -28,11 +28,13 @@ async def _render_boost_page(callback: CallbackQuery, state: FSMContext, page: i
     user_id = callback.from_user.id
 
     # Execution subquery filter — skip campaigns user already started
+    # Включая APPROVED — пользователь не видит выполненные задания (ТЗ §3.4)
     pending_statuses = [
         "pending",
         "waiting_screenshot",
         "waiting_approval",
         "in_progress",
+        "approved",
     ]
 
     subq = (
@@ -165,6 +167,11 @@ async def cb_boost_check(callback: CallbackQuery, state: FSMContext):
             await callback.answer(TEXT_NO_OWN_JOBS)
             return
 
+        # ТЗ §3.2: проверка наличия свободных мест перед принятием выполнения
+        if campaign.completed_count >= campaign.total_count:
+            await callback.answer("Задание уже выполнено полностью. Свободных мест нет.", show_alert=True)
+            return
+
         existing = await session.execute(
             select(Execution).where(
                 and_(
@@ -241,7 +248,7 @@ async def cb_boost_check(callback: CallbackQuery, state: FSMContext):
         await update_campaign_budget(
             session, campaign_id, "budget_used",
             campaign.reward_per_execution,
-            source_key=f"camp_budget_use_boost:{campaign_id}",
+            source_key=f"camp_budget_use_boost:{campaign_id}:{user_id}",
         )
 
         control = SubscriptionControl(

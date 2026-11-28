@@ -224,6 +224,10 @@ async def msg_custom_amount(message: Message, state: FSMContext):
 async def cb_confirm_purchase(callback: CallbackQuery, state: FSMContext):
     from states import PurchaseStates
     from aiogram.types import LabeledPrice
+    from database import Session
+    from sqlalchemy import select
+    from models import StarPayment
+    import uuid
 
     data = await state.get_data()
     leor_amount = data.get("leor_amount")
@@ -237,17 +241,59 @@ async def cb_confirm_purchase(callback: CallbackQuery, state: FSMContext):
 
     invoice_title = f"Покупка {leor_amount:,} Leor"
     invoice_description = f"{calc['total_leor_credited']:,} Leor (включая бонус)"
-    # Encode rate in payload: "buy:{leor_amount}:{rate}" so payment.py can use it
     invoice_payload = f"buy:{leor_amount}:{rate}"
+
+    # Создаём StarPayment со статусом "pending" ДО выставления счёта (ТЗ §2.3)
+    session = Session()
+    try:
+        existing = await session.execute(
+            select(StarPayment).where(
+                and_(
+                    StarPayment.user_id == callback.from_user.id,
+                    StarPayment.status == "pending",
+                    StarPayment.leor_amount == leor_amount,
+                )
+            )
+        )
+        pending = existing.scalar_one_or_none()
+
+        if pending:
+            # Повторное нажатие — используем существующий заказ
+            payment = pending
+        else:
+            payment_id = str(uuid.uuid4())[:16]
+            payment = StarPayment(
+                user_id=callback.from_user.id,
+                leor_amount=leor_amount,
+                rate_at_purchase=rate,
+                exact_cost=calc["exact_cost"],
+                stars_to_pay=calc["stars_to_pay"],
+                bonus_leor=calc["bonus_leor"],
+                total_leor_credited=calc["total_leor_credited"],
+                telegram_payment_id=payment_id,
+                status="pending",
+            )
+            session.add(payment)
+            await session.commit()
+    except Exception as e:
+        await session.rollback()
+        await callback.answer(f"Ошибка при создании заказа: {e}")
+        return
+    finally:
+        await session.close()
 
     from main import bot
     await bot.send_invoice(
         chat_id=callback.message.chat.id,
         title=invoice_title,
         description=invoice_description,
-        payload=invoice_payload.encode("utf-8"),
+        payload=invoice_payload,  # aiogram 3.x: invoice_payload должен быть str
         currency=settings.stars_currency,
         prices=[LabeledPrice(label=invoice_title, amount=calc["stars_to_pay"])],
     )
     await state.set_state(PurchaseStates.CONFIRMING)
-    await state.update_data(leor_amount=leor_amount, rate=rate)
+    await state.update_data(
+        leor_amount=leor_amount,
+        rate=rate,
+        payment_id=payment.id,
+    )

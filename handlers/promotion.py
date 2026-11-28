@@ -803,7 +803,14 @@ async def cb_campaign_control(callback: CallbackQuery, state: FSMContext):
                 )
                 return
 
-            # Calculate truly remaining budget: budget_total - (budget_used - budget_refunded)
+            # === ТЗ §4.3: Возврат неиспользованного бюджета ===
+            # Считаем уже выплаченные награды (APPROVED executions)
+            executed_count = campaign.completed_count
+            executed_budget = executed_count * campaign.reward_per_execution
+
+            # Остаток = budget_total - budget_used + budget_refunded
+            # Но budget_used уже включает executed_budget, поэтому:
+            # фактический неиспользованный = budget_total - (budget_used - budget_refunded)
             used = campaign.budget_used - campaign.budget_refunded
             remaining_budget = campaign.budget_total - used
             if remaining_budget < 0:
@@ -852,7 +859,7 @@ async def cb_campaign_control(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data.startswith("edit_campaign:"))
 async def cb_edit_campaign(callback: CallbackQuery, state: FSMContext):
     from database import Session
-    from models import Campaign
+    from models import Campaign, Execution
 
     session = Session()
     try:
@@ -874,12 +881,33 @@ async def cb_edit_campaign(callback: CallbackQuery, state: FSMContext):
             await callback.answer("Кампания не найдена или у вас нет к ней доступа.")
             return
 
-        await state.set_state(EditCampaignStates.WAITING_EDIT_ACTION)
-        await state.update_data(campaign_id=campaign_id)
+        # Проверяем, есть ли выполнения — если да, редактирование запрещено (ТЗ §4.3)
+        exec_result = await session.execute(
+            select(Execution).where(Execution.campaign_id == campaign_id)
+        )
+        has_executions = exec_result.scalar_one_or_none() is not None
 
-        text = "Выберите действие:\n\n1 — Изменить количество\n2 — Изменить награду\n3 — Назад"
-        await callback.message.edit_text(text)
-        await callback.answer()
+        await state.set_state(EditCampaignStates.WAITING_EDIT_ACTION)
+        await state.update_data(
+            campaign_id=campaign_id,
+            edit_nonce=int(time.time()),
+            has_executions=has_executions,
+        )
+
+        if has_executions:
+            # ТЗ §4.3: редактирование после первого выполнения запрещено
+            await callback.message.edit_text(
+                "Редактирование запрещено: у кампании уже есть выполнения.\n\n"
+                "Доступны: Пауза/Продолжить, Удаление."
+            )
+            await callback.answer()
+        else:
+            text = "Выберите действие:\n\n1 — Изменить количество\n2 — Изменить награду\n3 — Назад"
+            await callback.message.edit_text(text)
+            await callback.answer()
+    except Exception as e:
+        await session.rollback()
+        await callback.answer(f"Ошибка: {e}")
     finally:
         await session.close()
 
@@ -925,6 +953,12 @@ async def msg_new_count(message: Message, state: FSMContext):
     campaign_id = data.get("campaign_id")
     user_id = message.from_user.id
 
+    # ТЗ §4.3: редактирование запрещено, если есть выполнения
+    if data.get("has_executions"):
+        await message.answer("Редактирование запрещено: у кампании уже есть выполнения.")
+        await state.clear()
+        return
+
     session = Session()
     try:
         result = await session.execute(
@@ -965,19 +999,20 @@ async def msg_new_count(message: Message, state: FSMContext):
             await state.clear()
             return
 
+        nonce = data.get("edit_nonce", 0)
         budget_diff = (new_count - campaign.total_count) * campaign.reward_per_execution
         if budget_diff > 0:
             await update_balance(
                 session, user_id, budget_diff,
                 OperationType.RESERVE,
-                source_key=f"edit_count_increase:{campaign_id}:{new_count}",
+                source_key=f"edit_count_increase:{campaign_id}:{new_count}:{nonce}",
                 campaign_id=campaign_id,
             )
         elif budget_diff < 0:
             await update_balance(
                 session, user_id, -budget_diff,
                 OperationType.UNRESERVE,
-                source_key=f"edit_count_decrease:{campaign_id}:{new_count}",
+                source_key=f"edit_count_decrease:{campaign_id}:{new_count}:{nonce}",
                 campaign_id=campaign_id,
             )
 
@@ -1019,6 +1054,12 @@ async def msg_new_reward(message: Message, state: FSMContext):
     campaign_id = data.get("campaign_id")
     user_id = message.from_user.id
 
+    # ТЗ §4.3: редактирование запрещено, если есть выполнения
+    if data.get("has_executions"):
+        await message.answer("Редактирование запрещено: у кампании уже есть выполнения.")
+        await state.clear()
+        return
+
     session = Session()
     try:
         result = await session.execute(
@@ -1052,20 +1093,21 @@ async def msg_new_reward(message: Message, state: FSMContext):
             await state.clear()
             return
 
+        nonce = data.get("edit_nonce", 0)
         remaining_slots = campaign.total_count - campaign.completed_count
         budget_diff = (new_reward - campaign.reward_per_execution) * remaining_slots
         if budget_diff > 0:
             await update_balance(
                 session, user_id, budget_diff,
                 OperationType.RESERVE,
-                source_key=f"edit_reward_increase:{campaign_id}:{new_reward}",
+                source_key=f"edit_reward_increase:{campaign_id}:{new_reward}:{nonce}",
                 campaign_id=campaign_id,
             )
         elif budget_diff < 0:
             await update_balance(
                 session, user_id, -budget_diff,
                 OperationType.UNRESERVE,
-                source_key=f"edit_reward_decrease:{campaign_id}:{new_reward}",
+                source_key=f"edit_reward_decrease:{campaign_id}:{new_reward}:{nonce}",
                 campaign_id=campaign_id,
             )
 

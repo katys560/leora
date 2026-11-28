@@ -189,7 +189,8 @@ class StarPayment(Base):
     bonus_leor = Column(Integer, nullable=False)
     total_leor_credited = Column(Integer, nullable=False)
 
-    telegram_charge_id = Column(String(255), nullable=False, unique=True)
+    telegram_payment_id = Column(String(255), nullable=True)  # внутренний ID, до выставления счёта
+    telegram_charge_id = Column(String(255), nullable=False, unique=True)  # ID от Telegram после оплаты
     status = Column(String, default="pending", nullable=False)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
