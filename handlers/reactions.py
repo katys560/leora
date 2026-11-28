@@ -34,6 +34,9 @@ CATEGORY_NAME_MAP: dict[str, str] = {
     "reactions": "Реакции",
 }
 
+# Кэш типов чатов (группа/канал) для определения auto vs screenshot
+_chat_type_cache: dict[int, str] = {}
+
 
 async def _render_reactions_page(callback: CallbackQuery, state: FSMContext, page: int = 0):
     """Render a page of reaction campaigns with A/S detection, pagination and execution filtering."""
@@ -73,8 +76,8 @@ async def _render_reactions_page(callback: CallbackQuery, state: FSMContext, pag
                     Campaign.status == CampaignStatus.ACTIVE,
                     Campaign.owner_id != user_id,
                     Campaign.completed_count < Campaign.total_count,
-                    (Campaign.budget_total - Campaign.budget_used)
-                    > (Campaign.budget_used - Campaign.budget_refunded),
+                    # Остаток бюджета: total - (used - refunded) > 0
+                    (Campaign.budget_total - (Campaign.budget_used - Campaign.budget_refunded)) > 0,
                     Campaign.id.notin_(subq),
                 )
             )
@@ -99,24 +102,31 @@ async def _render_reactions_page(callback: CallbackQuery, state: FSMContext, pag
 
         has_next = len(campaigns) > ITEMS
         display = campaigns[:ITEMS]
-        campaign = display[0]
-
-        # A/S detection: only ONE button type
-        # Auto (A) — bot CAN get message_reaction updates: has target_message_id and reactions defined
-        has_auto = bool(campaign.reactions) and campaign.target_message_id is not None
-
-        chat_title = campaign.target_chat_title or f"#{campaign.target_chat_id}"
-        username = campaign.target_chat_username or chat_title.lstrip("@")
-        link = f"https://t.me/{username}"
 
         kb_builder = InlineKeyboardBuilder()
+        for c in display:
+            chat_title = c.target_chat_title or f"#{c.target_chat_id}"
+            username = c.target_chat_username or chat_title.lstrip("@")
+            link = f"https://t.me/{username}"
 
-        if has_auto:
-            kb_builder.button(text=f"A · {campaign.reward_per_execution} L", url=link)
-            kb_builder.button(text="🔄", callback_data=f"reaction_auto:{campaign.id}")
-        else:
-            kb_builder.button(text=f"S · {campaign.reward_per_execution} L", url=link)
-            kb_builder.button(text="🔄", callback_data=f"reaction_screenshot:{campaign.id}")
+            # Определяем тип: группа → авто, канал → скриншот
+            # API-вызов на каждую кампанию дорог — используем кэш
+            cache_key = c.target_chat_id
+            if cache_key not in _chat_type_cache:
+                try:
+                    chat_member = await bot.get_chat(cache_key)
+                    _chat_type_cache[cache_key] = chat_member.type
+                except Exception:
+                    # Не смогли определить → скриншот (безопасный fallback)
+                    _chat_type_cache[cache_key] = "channel"
+            has_auto = _chat_type_cache[cache_key] == "group"
+
+            if has_auto:
+                kb_builder.button(text=f"A · {c.reward_per_execution} L", url=link)
+                kb_builder.button(text="🔄", callback_data=f"reaction_auto:{c.id}")
+            else:
+                kb_builder.button(text=f"S · {c.reward_per_execution} L", url=link)
+                kb_builder.button(text="🔄", callback_data=f"reaction_screenshot:{c.id}")
 
         # Pagination buttons
         nav_buttons = []
@@ -129,15 +139,23 @@ async def _render_reactions_page(callback: CallbackQuery, state: FSMContext, pag
 
         kb_builder.row([InlineKeyboardButton(text="К категориям", callback_data="earn_back:reactions")])
 
-        msg_text = (
-            f"Реакции\n"
-            f"Чат: {chat_title}\n"
-            f"Награда: {campaign.reward_per_execution} L"
-        )
-        if has_auto:
-            msg_text += f"\nДопустимые реакции: {campaign.reactions}"
+        # Текст: показываем информацию о первом задании (как и раньше)
+        first = display[0]
+        first_chat_title = first.target_chat_title or f"#{first.target_chat_id}"
+        msg_text = f"Реакции\nЧат: {first_chat_title}\nНаграда: {first.reward_per_execution} L"
+        # Определяем тип для первого элемента (для текста)
+        first_cache_key = first.target_chat_id
+        if first_cache_key not in _chat_type_cache:
+            try:
+                chat_member = await bot.get_chat(first_cache_key)
+                _chat_type_cache[first_cache_key] = chat_member.type
+            except Exception:
+                _chat_type_cache[first_cache_key] = "channel"
+        first_has_auto = _chat_type_cache[first_cache_key] == "group"
+        if first_has_auto:
+            msg_text += f"\nДопустимые реакции: {first.reactions}"
 
-        await state.update_data(campaign_id=campaign.id, has_auto=has_auto, page=page)
+        await state.update_data(campaign_id=first.id, has_auto=first_has_auto, page=page)
         await callback.message.edit_text(
             msg_text,
             reply_markup=kb_builder.as_markup(),
@@ -222,6 +240,13 @@ async def cb_reaction_auto(callback: CallbackQuery, state: FSMContext):
             await session.rollback()
             await callback.answer("Вы уже выполняете это задание. Дождитесь завершения.", show_alert=True)
             return
+
+        # Резервируем бюджет кампании при начале выполнения (автоматически)
+        await utils.update_campaign_budget(
+            session, campaign_id, "budget_used",
+            campaign.reward_per_execution,
+            source_key=f"reaction_reserve:{campaign_id}:{user_id}",
+        )
 
         await callback.answer(
             TEXT_AUTO_WAITING,
@@ -375,6 +400,7 @@ async def _notify_campaign_complete(bot, campaign):
 
 async def _process_reaction_update(update, new_reaction_emoji: str):
     """Проверяет, соответствует ли реакция авто-заданию, и начисляет награду."""
+    import utils
     from database import Session
     from models import (
         Campaign, Execution, ExecutionStatus,
@@ -443,6 +469,7 @@ async def _process_reaction_update(update, new_reaction_emoji: str):
                 campaign_id=campaign.id,
                 execution_id=execution.id,
             )
+            # Бюджет уже зарезервирован при IN_PROGRESS — дублировать не нужно
             await session.commit()
 
             try:

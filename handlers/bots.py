@@ -79,8 +79,8 @@ async def _render_bots_page(callback: CallbackQuery, state: FSMContext, bot_type
                     Campaign.status == CampaignStatus.ACTIVE,
                     Campaign.owner_id != user_id,
                     Campaign.completed_count < Campaign.total_count,
-                    (Campaign.budget_total - Campaign.budget_used)
-                    > (Campaign.budget_used - Campaign.budget_refunded),
+                    # Остаток бюджета: total - (used - refunded) > 0
+                    (Campaign.budget_total - (Campaign.budget_used - Campaign.budget_refunded)) > 0,
                     Campaign.id.notin_(subq),
                 )
             )
@@ -208,11 +208,21 @@ async def cb_bot_check(callback: CallbackQuery, state: FSMContext):
         await state.update_data(campaign_id=campaign_id)
 
         instruction = campaign.instruction or "Нажмите /start в боте и отправьте скриншот."
-        if campaign.category.value == "bot_task":
-            deadline = datetime.now(timezone.utc) + timedelta(minutes=settings.bot_task_max_minutes)
-            await state.update_data(deadline=deadline.isoformat())
-            instruction += f"\n\nВремя на выполнение: {settings.bot_task_max_minutes} минут."
 
+        # Устанавливаем deadline в зависимости от типа задания (ТЗ: оба типа имеют ограничения)
+        # Используем campaign.bot_type (устанавливается при создании кампании)
+        is_task = campaign.bot_type == "task_start"
+        if is_task:
+            max_minutes = settings.bot_task_max_minutes
+            deadline = datetime.now(timezone.utc) + timedelta(minutes=max_minutes)
+            instruction += f"\n\nВремя на выполнение: {max_minutes} минут."
+        else:
+            # simple_start — более быстрое ограничение
+            max_minutes = settings.bot_simple_start_max_minutes
+            deadline = datetime.now(timezone.utc) + timedelta(minutes=max_minutes)
+            instruction += f"\n\nВремя на выполнение: {max_minutes} минут."
+
+        await state.update_data(deadline=deadline.isoformat())
         await callback.message.answer(instruction + "\n\nПосле выполнения отправьте скриншот в этом чате.")
     finally:
         await session.close()

@@ -64,8 +64,8 @@ async def _render_views_page(callback: CallbackQuery, state: FSMContext, page: i
                     Campaign.status == CampaignStatus.ACTIVE,
                     Campaign.owner_id != user_id,
                     Campaign.completed_count < Campaign.total_count,
-                    (Campaign.budget_total - Campaign.budget_used)
-                    > (Campaign.budget_used - Campaign.budget_refunded),
+                    # Остаток бюджета: total - (used - refunded) > 0
+                    (Campaign.budget_total - (Campaign.budget_used - Campaign.budget_refunded)) > 0,
                     Campaign.id.notin_(subq),
                 )
             )
@@ -91,20 +91,23 @@ async def _render_views_page(callback: CallbackQuery, state: FSMContext, page: i
         # Peek: if there's a 9th item, there are more pages
         has_next = len(campaigns) > ITEMS
         display = campaigns[:ITEMS]
-        campaign = display[0]
-
-        chat_title = campaign.target_chat_title or f"#{campaign.target_chat_id}"
-        username = campaign.target_chat_username or chat_title.lstrip("@")
-        link = f"https://t.me/{username}"
-        reward_text = f"{campaign.reward_per_execution} L"
 
         kb_builder = InlineKeyboardBuilder()
-        kb_builder.button(text=reward_text, url=link)
-        kb_builder.button(text="🔄", callback_data=f"views_approve:{campaign.id}")
+        for c in display:
+            chat_title = c.target_chat_title or f"#{c.target_chat_id}"
+            username = c.target_chat_username or chat_title.lstrip("@")
+            link = f"https://t.me/{username}"
+            # Кнопка перехода к кампании
+            kb_builder.button(
+                text=f"{c.reward_per_execution} L — {chat_title}",
+                url=link,
+            )
+            # Кнопка начала выполнения (сохраняет campaign_id в state)
+            kb_builder.button(
+                text="✅ Выполняю",
+                callback_data=f"view_start:{c.id}",
+            )
         kb_builder.adjust(2)
-        kb_builder.row([
-            InlineKeyboardButton(text="Отправить скриншот", callback_data="send_screenshot"),
-        ])
 
         # Pagination buttons
         nav_buttons = []
@@ -117,10 +120,12 @@ async def _render_views_page(callback: CallbackQuery, state: FSMContext, page: i
 
         kb_builder.row([InlineKeyboardButton(text="К категориям", callback_data="earn_back:views")])
 
-        text = f"Просмотры\nНаграда: {campaign.reward_per_execution} L\n\nОткройте публикацию и отправьте скриншот."
+        text = f"Просмотры\n\n"
+        for c in display:
+            chat_title = c.target_chat_title or f"#{c.target_chat_id}"
+            text += f"• {chat_title}: {c.reward_per_execution} L\n"
 
-        await state.set_state(ViewsStates.WAITING_SCREENSHOT)
-        await state.update_data(campaign_id=campaign.id, page=page)
+        await state.update_data(page=page)
         await callback.message.edit_text(
             text,
             reply_markup=kb_builder.as_markup(),
@@ -144,6 +149,17 @@ async def cb_views_page(callback: CallbackQuery, state: FSMContext):
     parts = callback.data.split(":")
     page = int(parts[1])
     await _render_views_page(callback, state, page=page)
+
+
+@router.callback_query(F.data.startswith("view_start:"))
+async def cb_view_start(callback: CallbackQuery, state: FSMContext):
+    """Пользователь нажал '✅ Выполняю' на конкретной кампании."""
+    parts = callback.data.split(":")
+    campaign_id = int(parts[1])
+    await state.set_state(ViewsStates.WAITING_SCREENSHOT)
+    await state.update_data(campaign_id=campaign_id, page=0)
+    await callback.message.answer(TEXT_SCREENSHOT_PROMPT)
+    await callback.answer()
 
 
 @router.callback_query(F.data == "next_view")
@@ -188,6 +204,28 @@ async def msg_screenshot_views(message: Message, state: FSMContext):
         if campaign.owner_id == user_id:
             await message.answer(TEXT_NO_OWN_JOBS)
             await state.clear()
+            return
+
+        # === ЗАЩИТА: проверка на существующее ожидающее выполнение ===
+        # Исключаем повторную отправку скриншотов и несколько заявок на одно задание
+        existing = await session.execute(
+            select(Execution).where(
+                and_(
+                    Execution.campaign_id == campaign_id,
+                    Execution.user_id == user_id,
+                    Execution.status.in_([
+                        ExecutionStatus.WAITING_SCREENSHOT,
+                        ExecutionStatus.WAITING_APPROVAL,
+                        ExecutionStatus.IN_PROGRESS,
+                    ]),
+                )
+            )
+        )
+        if existing.scalar_one_or_none():
+            await message.answer(
+                "У вас уже есть ожидающее выполнение по этой кампании. "
+                "Дождитесь проверки текущего задания."
+            )
             return
 
         now = datetime.now(timezone.utc)

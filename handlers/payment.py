@@ -36,29 +36,26 @@ async def handle_successful_payment(message: TGMessage, state: FSMContext):
 
     # --- 1. Безопасная обработка payload (ТЗ §6.3) ---
     # invoice_payload — уже str в aiogram 3.x
+    # Формат: "buy:{leor_amount}:{rate}" → split даёт ["buy", "10000", "2.20"]
     payload = payment_info.invoice_payload
     if not payload.startswith("buy:"):
         return
 
-    # Parse leor_amount and rate from payload: "buy:{leor_amount}:{rate}"
-    parts = payload.split(":")
-    if len(parts) < 2:
+    parts = payload.split(":", 2)  # ["buy", "10000", "2.20"]
+    if len(parts) != 3:
         logger.error(f"Invalid payment payload: {payload}")
+        return
+
+    # parts[1] = leor_amount, parts[2] = rate (НЕ parts[0] — это "buy")
+    try:
+        leor_amount = int(parts[1])
+    except ValueError:
+        logger.error(f"Invalid leor_amount in payload: {payload}")
         return
 
     try:
-        leor_amount = int(parts[0].replace("buy:", ""))
-    except (ValueError, IndexError):
-        logger.error(f"Invalid payment payload: {payload}")
-        return
-
-    # Extract saved rate from payload; fall back to current rate if missing
-    if len(parts) > 2:
-        try:
-            saved_rate = float(parts[2])
-        except (ValueError, IndexError):
-            saved_rate = get_current_rate()
-    else:
+        saved_rate = float(parts[2])
+    except ValueError:
         saved_rate = get_current_rate()
 
     # --- 2. Проверка параметров платежа (ТЗ §6.3) ---

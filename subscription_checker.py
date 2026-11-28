@@ -19,28 +19,44 @@ logger = logging.getLogger(__name__)
 
 
 async def _check_single_control(ctrl: SubscriptionControl, session, bot: Bot) -> None:
-    """Обрабатывает один контроль подписки."""
+    """Обрабатывает один контроль подписки или буста."""
+    from models import Campaign
     now = datetime.now(timezone.utc)
+
+    # Определяем категорию кампании для выбора стратегии проверки
+    camp_result = await session.execute(
+        select(Campaign).where(Campaign.id == ctrl.campaign_id)
+    )
+    campaign = camp_result.scalar_one_or_none()
+    is_boost = campaign and campaign.category.value == "boost"
 
     # ===== СЛОЙ 1: ACTIVE (идёт семидневный контроль) =====
     if ctrl.status == SubscriptionControlStatus.ACTIVE:
         if now > ctrl.control_expires_at:
             ctrl.status = SubscriptionControlStatus.COMPLETED
-            logger.info(f"Контроль {ctrl.id} завершён (подписан весь период)")
+            logger.info(f"Контроль {ctrl.id} завершён (подписан/забустен весь период)")
             return
 
         try:
-            member = await bot.get_chat_member(
-                chat_id=ctrl.target_chat_id,
-                user_id=ctrl.user_id,
-            )
+            if is_boost:
+                # Для бустов: проверяем наличие буста в чате
+                boosts = await bot.get_user_chat_boosts(
+                    chat_id=ctrl.target_chat_id,
+                    user_id=ctrl.user_id,
+                )
+                is_valid = any(b.booster_user_id == ctrl.user_id for b in boosts.boosts)
+            else:
+                # Для подписок: проверяем членство в чате
+                member = await bot.get_chat_member(
+                    chat_id=ctrl.target_chat_id,
+                    user_id=ctrl.user_id,
+                )
+                is_valid = member.status in ("member", "administrator", "creator")
         except Exception as exc:
             logger.warning(f"Ошибка Telegram API при проверке контроля {ctrl.id}: {exc}")
             return
 
-        is_member = member.status in ("member", "administrator", "creator")
-
-        if not is_member:
+        if not is_valid:
             ctrl.status = SubscriptionControlStatus.FROZEN
             ctrl.recovery_deadline = now + timedelta(hours=24)
 
@@ -67,33 +83,49 @@ async def _check_single_control(ctrl: SubscriptionControl, session, bot: Bot) ->
                 )
                 campaign = camp_result.scalar_one_or_none()
                 owner_name = campaign.target_chat_title if campaign else "чата"
-                await bot.send_message(
-                    chat_id=ctrl.user_id,
-                    text=(
-                        f"⚠️ Вы отписались от {owner_name}.\n"
-                        f"Награда {ctrl.reward_amount} Leor заморожена.\n"
-                        f"У вас 24 часа на повторную подписку."
-                    ),
-                )
+                if is_boost:
+                    await bot.send_message(
+                        chat_id=ctrl.user_id,
+                        text=(
+                            f"⚠️ Ваш буст для {owner_name} удален.\n"
+                            f"Награда {ctrl.reward_amount} Leor заморожена.\n"
+                            f"У вас 24 часа на повторный буст."
+                        ),
+                    )
+                else:
+                    await bot.send_message(
+                        chat_id=ctrl.user_id,
+                        text=(
+                            f"⚠️ Вы отписались от {owner_name}.\n"
+                            f"Награда {ctrl.reward_amount} Leor заморожена.\n"
+                            f"У вас 24 часа на повторную подписку."
+                        ),
+                    )
             except Exception as exc:
                 logger.warning(f"Ошибка отправки уведомления пользователю {ctrl.user_id}: {exc}")
 
-            logger.info(f"Отписка пользователя {ctrl.user_id} от {ctrl.target_chat_id} (ctrl {ctrl.id})")
+            logger.info(f"{'Буст' if is_boost else 'Отписка'} пользователя {ctrl.user_id} от {ctrl.target_chat_id} (ctrl {ctrl.id})")
 
     # ===== СЛОЙ 2: FROZEN (ожидание восстановления) =====
     elif ctrl.status == SubscriptionControlStatus.FROZEN:
         try:
-            member = await bot.get_chat_member(
-                chat_id=ctrl.target_chat_id,
-                user_id=ctrl.user_id,
-            )
+            if is_boost:
+                boosts = await bot.get_user_chat_boosts(
+                    chat_id=ctrl.target_chat_id,
+                    user_id=ctrl.user_id,
+                )
+                is_valid = any(b.booster_user_id == ctrl.user_id for b in boosts.boosts)
+            else:
+                member = await bot.get_chat_member(
+                    chat_id=ctrl.target_chat_id,
+                    user_id=ctrl.user_id,
+                )
+                is_valid = member.status in ("member", "administrator", "creator")
         except Exception as exc:
             logger.warning(f"Ошибка Telegram API при проверке frozen контроля {ctrl.id}: {exc}")
             return
 
-        is_member = member.status in ("member", "administrator", "creator")
-
-        if is_member:
+        if is_valid:
             ctrl.status = SubscriptionControlStatus.RECOVERED
 
             await update_balance(
@@ -116,34 +148,28 @@ async def _check_single_control(ctrl: SubscriptionControl, session, bot: Bot) ->
             ctrl.control_expires_at = now + timedelta(days=7)
 
             try:
-                await bot.send_message(
-                    chat_id=ctrl.user_id,
-                    text="✅ Подписка восстановлена. Награда разблокирована.\nНовый 7-дневный контроль начат."
-                )
+                if is_boost:
+                    await bot.send_message(
+                        chat_id=ctrl.user_id,
+                        text="✅ Буст восстановлен. Награда разблокирована.\nНовый 7-дневный контроль начат."
+                    )
+                else:
+                    await bot.send_message(
+                        chat_id=ctrl.user_id,
+                        text="✅ Подписка восстановлена. Награда разблокирована.\nНовый 7-дневный контроль начат."
+                    )
             except Exception as exc:
                 logger.warning(f"Ошибка отправки уведомления о восстановлении {ctrl.user_id}: {exc}")
 
-            logger.info(f"Восстановление подписки пользователя {ctrl.user_id} (ctrl {ctrl.id})")
+            logger.info(f"Восстановление {'буста' if is_boost else 'подписки'} пользователя {ctrl.user_id} (ctrl {ctrl.id})")
 
         elif now > ctrl.recovery_deadline:
-            # === FIX 2: Check if user has enough balance before REVOKE ===
-            user_result = await session.execute(select(User).where(User.id == ctrl.user_id))
-            user = user_result.scalar_one_or_none()
-            if user and user.balance >= ctrl.reward_amount:
-                await update_balance(
-                    session, ctrl.user_id, ctrl.reward_amount,
-                    OperationType.REVOKE,
-                    source_key=f"revoke_sub:{ctrl.id}",
-                )
-            else:
-                # User already spent the money — still revoke but balance may go negative
-                # This is acceptable per TZ §17 (negative_balance_policy)
-                logger.warning(f"User {ctrl.user_id} has insufficient balance for revoke. Balance: {user.balance if user else 0}, needed: {ctrl.reward_amount}")
-                await update_balance(
-                    session, ctrl.user_id, ctrl.reward_amount,
-                    OperationType.REVOKE,
-                    source_key=f"revoke_sub:{ctrl.id}",
-                )
+            # REVOKE: balance не уйдёт в минус благодаря func.greatest(0, ...) в utils.py
+            await update_balance(
+                session, ctrl.user_id, ctrl.reward_amount,
+                OperationType.REVOKE,
+                source_key=f"revoke_sub:{ctrl.id}",
+            )
 
             ctrl.status = SubscriptionControlStatus.REVOKED
 
@@ -160,15 +186,22 @@ async def _check_single_control(ctrl: SubscriptionControl, session, bot: Bot) ->
                 )
 
             try:
-                await bot.send_message(
-                    chat_id=ctrl.user_id,
-                    text="❌ 24 часа на восстановление подписки истекли. "
-                         f"Награда {ctrl.reward_amount} Leor окончательно отозвана."
-                )
+                if is_boost:
+                    await bot.send_message(
+                        chat_id=ctrl.user_id,
+                        text="❌ 24 часа на восстановление буста истекли. "
+                             f"Награда {ctrl.reward_amount} Leor окончательно отозвана."
+                    )
+                else:
+                    await bot.send_message(
+                        chat_id=ctrl.user_id,
+                        text="❌ 24 часа на восстановление подписки истекли. "
+                             f"Награда {ctrl.reward_amount} Leor окончательно отозвана."
+                    )
             except Exception as exc:
                 logger.warning(f"Ошибка отправки уведомления об отзыве {ctrl.user_id}: {exc}")
 
-            logger.info(f"Отзыв подписки пользователя {ctrl.user_id} (ctrl {ctrl.id})")
+            logger.info(f"Отзыв {'буста' if is_boost else 'подписки'} пользователя {ctrl.user_id} (ctrl {ctrl.id})")
 
 
 async def _check_expired_evidence(session, bot: Bot) -> int:

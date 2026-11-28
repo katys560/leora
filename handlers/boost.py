@@ -56,8 +56,8 @@ async def _render_boost_page(callback: CallbackQuery, state: FSMContext, page: i
                     Campaign.status == CampaignStatus.ACTIVE,
                     Campaign.owner_id != user_id,
                     Campaign.completed_count < Campaign.total_count,
-                    (Campaign.budget_total - Campaign.budget_used)
-                    > (Campaign.budget_used - Campaign.budget_refunded),
+                    # Остаток бюджета: total - (used - refunded) > 0
+                    (Campaign.budget_total - (Campaign.budget_used - Campaign.budget_refunded)) > 0,
                     Campaign.id.notin_(subq),
                 )
             )
@@ -179,7 +179,8 @@ async def cb_boost_check(callback: CallbackQuery, state: FSMContext):
             return
 
         try:
-            boosts = await bot.getUserChatBoosts(
+            # aiogram 3.x: snake_case метод
+            boosts = await bot.get_user_chat_boosts(
                 chat_id=campaign.target_chat_id,
                 user_id=user_id,
             )

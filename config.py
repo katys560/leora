@@ -33,6 +33,7 @@ class Settings(BaseSettings):
     subscription_control_days: int = 7
     subscription_recovery_hours: int = 24
     bot_task_max_minutes: int = 60
+    bot_simple_start_max_minutes: int = 10
 
     items_per_page: int = 8
 

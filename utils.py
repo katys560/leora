@@ -5,7 +5,7 @@ import hashlib
 from datetime import datetime, timezone
 from typing import Literal
 
-from sqlalchemy import select, update, text, and_
+from sqlalchemy import select, update, text, and_, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config import settings
@@ -265,14 +265,17 @@ async def update_balance(
         session.add(user)
         await session.flush()
 
-    # === CRITICAL FIX: REVOKE direction ===
-    # REVOKE: balance -= abs(amount) — может уйти в минус
+    # === REVOKE: balance -= abs(amount), но не ниже 0 (защита от отрицательного баланса) ===
     if op_type == OperationType.REVOKE:
         abs_amount = abs(amount)
         await session.execute(
             update(User)
             .where(User.id == user_id)
-            .values(**{_BALANCE_FIELD_MAP["balance"]: _BALANCE_FIELD_MAP["balance"] - abs_amount})
+            .values(**{
+                _BALANCE_FIELD_MAP["balance"]: func.greatest(
+                    0, _BALANCE_FIELD_MAP["balance"] - abs_amount
+                )
+            })
         )
     else:
         # Перемещение между балансами
@@ -281,16 +284,28 @@ async def update_balance(
             from_field, to_field = transfer
 
             if from_field and to_field:
-                # Перемещение между балансами: balance -= amount, other += abs(amount)
-                # amount положительный для FREEZE/RESERVE (уменьшаем from, увеличиваем to)
+                # Перемещение между балансами: from -= amount, to += abs(amount)
+                # amount положительный для FREEZE/RESERVE
+                # FREEZE: не замораживать больше, чем есть доступного баланса (防止 отрицательный баланс)
                 abs_amount = abs(amount)
-                await session.execute(
-                    update(User)
-                    .where(User.id == user_id)
-                    .values(
-                        **{_BALANCE_FIELD_MAP[from_field]: _BALANCE_FIELD_MAP[from_field] - abs_amount}
+                if op_type == OperationType.FREEZE:
+                    await session.execute(
+                        update(User)
+                        .where(User.id == user_id)
+                        .values(**{
+                            _BALANCE_FIELD_MAP[from_field]: func.greatest(
+                                0, _BALANCE_FIELD_MAP[from_field] - abs_amount
+                            )
+                        })
                     )
-                )
+                else:
+                    await session.execute(
+                        update(User)
+                        .where(User.id == user_id)
+                        .values(
+                            **{_BALANCE_FIELD_MAP[from_field]: _BALANCE_FIELD_MAP[from_field] - abs_amount}
+                        )
+                    )
                 await session.execute(
                     update(User)
                     .where(User.id == user_id)

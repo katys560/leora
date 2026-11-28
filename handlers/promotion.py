@@ -558,7 +558,12 @@ async def cb_publish(callback: CallbackQuery, state: FSMContext):
         # Check bot permissions for subscription checks (for channel/group)
         if category in ("channel", "group"):
             try:
-                await bot.get_chat_administrator(chat_id=target_chat_id)
+                # aiogram 3.x: get_chat_administrators (возвращает list)
+                admins = await bot.get_chat_administrators(chat_id=target_chat_id)
+                # Проверяем, что бот есть в администраторах
+                bot_found = any(a.user.id == bot.id for a in admins)
+                if not bot_found:
+                    raise TelegramAPIError("Бот не является администратором чата")
             except TelegramAPIError:
                 await callback.message.edit_text(
                     "Бот не имеет прав для проверки подписки в этом чате. "
@@ -612,10 +617,11 @@ async def cb_publish(callback: CallbackQuery, state: FSMContext):
 @router.callback_query(F.data == "edit_params")
 async def cb_edit_params(callback: CallbackQuery, state: FSMContext):
     """Возврат к изменению параметров (перезапуск создания)."""
-    await state.clear()
+    # Считаем категорию ДО очистки стейта
     data = await state.get_data()
     category = data.get("category", "channel")
 
+    await state.clear()
     await state.set_state(CreateCampaignStates.WAITING_OBJECT)
     await state.update_data(category=category)
 
@@ -776,6 +782,27 @@ async def cb_campaign_control(callback: CallbackQuery, state: FSMContext):
                 )
                 await callback.answer("Кампания продолжена.")
         elif action == "delete_campaign":
+            # === Проверка на активные/ожидающие выполнения ===
+            active_execs = await session.execute(
+                select(Execution).where(
+                    and_(
+                        Execution.campaign_id == campaign_id,
+                        Execution.status.in_([
+                            ExecutionStatus.PENDING,
+                            ExecutionStatus.IN_PROGRESS,
+                            ExecutionStatus.WAITING_SCREENSHOT,
+                            ExecutionStatus.WAITING_APPROVAL,
+                        ]),
+                    )
+                )
+            )
+            if active_execs.scalar_one_or_none():
+                await callback.answer(
+                    "Нельзя удалить кампанию с активными или ожидающими выполнениями. "
+                    "Дождитесь завершения или отклоните их."
+                )
+                return
+
             # Calculate truly remaining budget: budget_total - (budget_used - budget_refunded)
             used = campaign.budget_used - campaign.budget_refunded
             remaining_budget = campaign.budget_total - used
@@ -788,6 +815,25 @@ async def cb_campaign_control(callback: CallbackQuery, state: FSMContext):
                     OperationType.UNRESERVE,
                     source_key=f"unreserve_delete:{campaign_id}",
                     campaign_id=campaign_id,
+                )
+
+            # Soft-delete: помечаем все pending executions как expired
+            for status in ExecutionStatus:
+                await session.execute(
+                    update(Execution)
+                    .where(
+                        and_(
+                            Execution.campaign_id == campaign_id,
+                            Execution.status.in_([
+                                ExecutionStatus.PENDING,
+                                ExecutionStatus.IN_PROGRESS,
+                                ExecutionStatus.WAITING_SCREENSHOT,
+                                ExecutionStatus.WAITING_APPROVAL,
+                                ExecutionStatus.APPROVED,
+                            ]),
+                        )
+                    )
+                    .values(status=ExecutionStatus.EXPIRED)
                 )
 
             campaign.status = CampaignStatus.COMPLETED
@@ -833,6 +879,7 @@ async def cb_edit_campaign(callback: CallbackQuery, state: FSMContext):
 
         text = "Выберите действие:\n\n1 — Изменить количество\n2 — Изменить награду\n3 — Назад"
         await callback.message.edit_text(text)
+        await callback.answer()
     finally:
         await session.close()
 
@@ -923,14 +970,14 @@ async def msg_new_count(message: Message, state: FSMContext):
             await update_balance(
                 session, user_id, budget_diff,
                 OperationType.RESERVE,
-                source_key=f"edit_count_increase:{campaign_id}",
+                source_key=f"edit_count_increase:{campaign_id}:{new_count}",
                 campaign_id=campaign_id,
             )
         elif budget_diff < 0:
             await update_balance(
                 session, user_id, -budget_diff,
                 OperationType.UNRESERVE,
-                source_key=f"edit_count_decrease:{campaign_id}",
+                source_key=f"edit_count_decrease:{campaign_id}:{new_count}",
                 campaign_id=campaign_id,
             )
 
@@ -1011,14 +1058,14 @@ async def msg_new_reward(message: Message, state: FSMContext):
             await update_balance(
                 session, user_id, budget_diff,
                 OperationType.RESERVE,
-                source_key=f"edit_reward_increase:{campaign_id}",
+                source_key=f"edit_reward_increase:{campaign_id}:{new_reward}",
                 campaign_id=campaign_id,
             )
         elif budget_diff < 0:
             await update_balance(
                 session, user_id, -budget_diff,
                 OperationType.UNRESERVE,
-                source_key=f"edit_reward_decrease:{campaign_id}",
+                source_key=f"edit_reward_decrease:{campaign_id}:{new_reward}",
                 campaign_id=campaign_id,
             )
 
