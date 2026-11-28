@@ -88,9 +88,9 @@ async def handle_successful_payment(message: TGMessage, state: FSMContext):
     user_id = message.from_user.id
     charge_id = payment_info.telegram_payment_charge_id
 
-    # --- 1. Проверка дубликата charge_id ---
     session = Session()
     try:
+        # --- 1. Проверка дубликата charge_id (ТЗ §5) ---
         existing = await session.execute(
             select(StarPayment).where(StarPayment.telegram_charge_id == charge_id)
         )
@@ -109,7 +109,7 @@ async def handle_successful_payment(message: TGMessage, state: FSMContext):
             logger.error(f"Empty telegram_payment_id in payload: {payload}")
             return
 
-        # --- 3. Ищем pending-заказ по telegram_payment_id ---
+        # --- 3. Ищем pending-заказ по telegram_payment_id (ТЗ §4) ---
         pending_result = await session.execute(
             select(StarPayment).where(
                 and_(
@@ -121,20 +121,37 @@ async def handle_successful_payment(message: TGMessage, state: FSMContext):
         pending_payment = pending_result.scalar_one_or_none()
 
         if not pending_payment:
-            logger.error(f"No pending StarPayment found for telegram_payment_id: {telegram_payment_id}")
+            # ТЗ §3: Заказ не найден, но Telegram подтвердил оплату.
+            # Сохраняем данные платежа для восстановления (не игнорируем!).
+            from models import PendingPaymentRecovery
+            recovery = PendingPaymentRecovery(
+                telegram_charge_id=charge_id,
+                telegram_payment_id=telegram_payment_id,
+                user_id=user_id,
+                currency=payment_info.currency,
+                total_amount=payment_info.total_amount,
+                invoice_payload=payload,
+                created_at=message.date,
+                status="pending",
+            )
+            session.add(recovery)
+            await session.commit()
+            logger.warning(
+                f"Платёж {charge_id} не найден в заказах. Сохранено для восстановления."
+            )
             return
 
-        # --- 4. Проверяем владельца заказа ---
+        # --- 4. Проверяем владельца заказа (ТЗ §4) ---
         if pending_payment.user_id != user_id:
             logger.error(f"User {user_id} trying to pay order for user {pending_payment.user_id}")
             return
 
-        # --- 5. Проверяем валюту ---
+        # --- 5. Проверяем валюту (ТЗ §4) ---
         if payment_info.currency != "XTR":
             logger.error(f"Invalid currency: {payment_info.currency}, expected XTR")
             return
 
-        # --- 6. Сверяем сумму ---
+        # --- 6. Сверяем сумму (ТЗ §4) ---
         if pending_payment.stars_to_pay != payment_info.total_amount:
             logger.error(
                 f"Stars mismatch for payment {pending_payment.id}: "
@@ -142,13 +159,13 @@ async def handle_successful_payment(message: TGMessage, state: FSMContext):
             )
             return
 
-        # --- 7. Обновляем StarPayment ---
+        # --- 7. Обновляем StarPayment и начисляем LEOR (ТЗ §4 — атомарность) ---
         pending_payment.telegram_charge_id = charge_id
         pending_payment.status = "paid"
         pending_payment.paid_at = message.date
         await session.flush()
 
-        # --- 8. Начисляем LEOR из сохранённых параметров заказа ---
+        # Начисляем LEOR из сохранённых параметров заказа
         await update_balance(
             session, user_id, pending_payment.total_leor_credited,
             OperationType.PURCHASE,
@@ -156,10 +173,10 @@ async def handle_successful_payment(message: TGMessage, state: FSMContext):
             payment_id=pending_payment.id,
         )
 
-        # --- 9. Фиксируем одну транзакцию ---
+        # --- 8. Фиксируем одну транзакцию (ТЗ §4) ---
         await session.commit()
 
-        # --- 10. Очищаем FSM ---
+        # --- 9. Очищаем FSM ---
         await state.clear()
 
         await message.answer(

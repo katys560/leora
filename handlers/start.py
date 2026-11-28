@@ -242,6 +242,7 @@ async def cb_confirm_purchase(callback: CallbackQuery, state: FSMContext):
     calc = calculate_purchase_cost(leor_amount, rate)
 
     # Создаём StarPayment со статусом "pending" ДО выставления счёта (ТЗ §2.3)
+    # Сохраняем значения в обычные переменные до закрытия сессии (ТЗ §2)
     session = Session()
     try:
         # Ищем существующий pending-заказ для этого пользователя и суммы
@@ -258,9 +259,13 @@ async def cb_confirm_purchase(callback: CallbackQuery, state: FSMContext):
 
         if pending:
             # Повторное нажатие — используем существующий заказ с его параметрами
-            payment = pending
             # Пересчитываем calc из сохранённых rate_at_purchase и leor_amount
             calc = calculate_purchase_cost(pending.leor_amount, pending.rate_at_purchase)
+            # Извлекаем значения ДО закрытия сессии
+            payment_id = pending.id
+            leor_amount_val = pending.leor_amount
+            stars_amount = pending.stars_to_pay
+            telegram_payment_id = pending.telegram_payment_id
         else:
             # Новый заказ
             payment_id = str(uuid.uuid4())[:16]
@@ -277,6 +282,10 @@ async def cb_confirm_purchase(callback: CallbackQuery, state: FSMContext):
             )
             session.add(payment)
             await session.commit()
+            # Извлекаем значения ДО закрытия сессии
+            leor_amount_val = leor_amount
+            stars_amount = calc["stars_to_pay"]
+            telegram_payment_id = payment_id
     except Exception as e:
         await session.rollback()
         await callback.answer(f"Ошибка при создании заказа: {e}")
@@ -284,25 +293,36 @@ async def cb_confirm_purchase(callback: CallbackQuery, state: FSMContext):
     finally:
         await session.close()
 
-    # Параметры счёта соответствуют одной записи заказа
-    invoice_title = f"Покупка {payment.leor_amount:,} Leor"
+    # Параметры счёта — используем обычные переменные, а не ORM-объект
+    invoice_title = f"Покупка {leor_amount_val:,} Leor"
     invoice_description = f"{calc['total_leor_credited']:,} Leor (включая бонус)"
     # Payload содержит уникальный ID заказа (ТЗ §3)
-    invoice_payload = f"buy:{payment.telegram_payment_id}"
+    invoice_payload = f"buy:{telegram_payment_id}"
 
     from main import bot
-    await bot.send_invoice(
-        chat_id=callback.message.chat.id,
-        title=invoice_title,
-        description=invoice_description,
-        payload=invoice_payload,  # aiogram 3.x: invoice_payload должен быть str
-        currency=settings.stars_currency,
-        prices=[LabeledPrice(label=invoice_title, amount=calc["stars_to_pay"])],
-    )
+    try:
+        await bot.send_invoice(
+            chat_id=callback.message.chat.id,
+            title=invoice_title,
+            description=invoice_description,
+            payload=invoice_payload,  # aiogram 3.x: invoice_payload должен быть str
+            currency=settings.stars_currency,
+            prices=[LabeledPrice(label=invoice_title, amount=stars_amount)],
+        )
+    except Exception as e:
+        # ТЗ §6: ошибка при отправке invoice
+        # Заказ уже сохранён в БД — не удаляем его!
+        # Он будет использован при повторном нажатии кнопки.
+        logger.error(f"Ошибка при отправке invoice: {e}")
+        await callback.answer(f"Ошибка при выставлении счёта. Попробуйте ещё раз.")
+        # Не меняем состояние пользователя — при повторном нажатии будет найден существующий pending
+        return
+
     await state.set_state(PurchaseStates.CONFIRMING)
     await state.update_data(
-        leor_amount=payment.leor_amount,
-        rate=payment.rate_at_purchase,
-        payment_id=payment.id,
-        telegram_payment_id=payment.telegram_payment_id,
+        leor_amount=leor_amount_val,
+        rate=calc["exact_cost"],  # сохраняем exact_cost, а не rate
+        payment_id=payment_id,
+        telegram_payment_id=telegram_payment_id,
+        stars_amount=stars_amount,
     )

@@ -189,12 +189,28 @@ class StarPayment(Base):
     bonus_leor = Column(Integer, nullable=False)
     total_leor_credited = Column(Integer, nullable=False)
 
-    telegram_payment_id = Column(String(255), nullable=True)  # внутренний ID, до выставления счёта
+    telegram_payment_id = Column(String(255), nullable=True, unique=True)  # внутренний ID, до выставления счёта
     telegram_charge_id = Column(String(255), nullable=True, unique=True)  # ID от Telegram после оплаты
     status = Column(String, default="pending", nullable=False)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     paid_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class PendingPaymentRecovery(Base):
+    """Вспомогательная таблица для восстановления платежей, где заказ не найден."""
+    __tablename__ = "pending_payment_recovery"
+
+    id = Column(Integer, primary_key=True)
+    telegram_charge_id = Column(String(255), nullable=True, unique=True)
+    telegram_payment_id = Column(String(255), nullable=True)
+    user_id = Column(BigInteger, nullable=False)
+    currency = Column(String(10), nullable=False)
+    total_amount = Column(Integer, nullable=False)
+    invoice_payload = Column(Text, nullable=True)
+    status = Column(String, default="pending", nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    recovered_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class SubscriptionControlStatus(str, enum.Enum):

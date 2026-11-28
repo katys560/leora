@@ -88,23 +88,23 @@ async def init_db():
         # star_payments: исправляем telegram_charge_id (nullable) — пересоздание таблицы
         # (SQLite не поддерживает ALTER COLUMN для изменения NOT NULL)
         result = await conn.execute(text("PRAGMA table_info(star_payments)"))
-        columns = [row[1] for row in result.fetchall()]
-        column_info = {row[1]: {"notnull": row[2], "dflt_value": row[4], "pk": row[5]} for row in result.fetchall()}
+        pragma_rows = result.fetchall()
+        columns = [row[1] for row in pragma_rows]
+        column_info = {}
+        for row in pragma_rows:
+            column_info[row[1]] = {"notnull": row[2], "dflt_value": row[4], "pk": row[5]}
 
-        if "telegram_charge_id" in columns and column_info["telegram_charge_id"]["notnull"]:
+        if "telegram_charge_id" in columns and column_info.get("telegram_charge_id", {}).get("notnull"):
             # Таблица существует, но telegram_charge_id имеет NOT NULL — пересоздаём
-            # 1. Запоминаем все существующие записи
+            # 1. Запоминаем все существующие записи (ВКЛЮЧАЯ оплаченные!)
             result = await conn.execute(text("SELECT * FROM star_payments"))
             existing_rows = result.fetchall()
             old_row_info = [dict(zip(columns, row)) for row in existing_rows]
+            old_count = len(old_row_info)
 
-            # 2. Удаляем старые внешние ключи и таблицу
-            await conn.execute(text("DROP TABLE IF EXISTS star_payments_old"))
-            await conn.execute(text("ALTER TABLE star_payments RENAME TO star_payments_old"))
-
-            # 3. Создаём новую таблицу с nullable telegram_charge_id
+            # 2. Создаём новую таблицу с nullable telegram_charge_id
             await conn.execute(text("""
-                CREATE TABLE star_payments (
+                CREATE TABLE star_payments_new (
                     id INTEGER PRIMARY KEY,
                     user_id BIGINT NOT NULL,
                     leor_amount INTEGER NOT NULL,
@@ -121,13 +121,14 @@ async def init_db():
                 )
             """))
 
-            # 4. Переносим все записи
+            # 3. Переносим ВСЕ записи (не только неоплаченные!)
             if old_row_info:
+                inserted_count = 0
+                skipped_count = 0
                 for row in old_row_info:
-                    # Пропускаем записи, где telegram_charge_id уже есть (чтобы не нарушить unique)
-                    if row.get("telegram_charge_id") is None:
+                    try:
                         await conn.execute(text("""
-                            INSERT INTO star_payments (
+                            INSERT INTO star_payments_new (
                                 id, user_id, leor_amount, rate_at_purchase,
                                 exact_cost, stars_to_pay, bonus_leor,
                                 total_leor_credited, telegram_payment_id,
@@ -137,16 +138,62 @@ async def init_db():
                                       :total_leor_credited, :telegram_payment_id,
                                       :telegram_charge_id, :status, :created_at, :paid_at)
                         """), row)
+                        inserted_count += 1
+                    except Exception as exc:
+                        # Пропускаем дубликаты (если charge_id уже есть)
+                        skipped_count += 1
+                        logger.warning(f"Пропущена запись при миграции star_payments (id={row.get('id')}): {exc}")
 
-            # 5. Удаляем старую таблицу
+                if inserted_count != old_count:
+                    logger.warning(f"Миграция star_payments: перенесено {inserted_count}/{old_count}, пропущено {skipped_count}")
+
+            # 4. Проверяем количество записей
+            result = await conn.execute(text("SELECT COUNT(*) FROM star_payments_new"))
+            new_count = result.scalar()
+            if new_count != old_count and skipped_count > 0:
+                # Есть расхождения — предупреждаем, но продолжаем
+                logger.warning(
+                    f"Миграция star_payments: расхождение {old_count} -> {new_count} "
+                    f"(пропущено дубликатов: {skipped_count})"
+                )
+
+            # 5. Удаляем старую таблицу и переименовываем новую
+            await conn.execute(text("DROP TABLE IF EXISTS star_payments_old"))
+            await conn.execute(text("ALTER TABLE star_payments RENAME TO star_payments_old"))
+            await conn.execute(text("ALTER TABLE star_payments_new RENAME TO star_payments"))
+
+            # 6. Удаляем временную таблицу
             await conn.execute(text("DROP TABLE IF EXISTS star_payments_old"))
 
-            logger = logging.getLogger(__name__)
-            logger.info("Миграция star_payments: telegram_charge_id сделан nullable (таблица пересоздана)")
+            logger.info(
+                f"Миграция star_payments завершена: {old_count} записей, "
+                f"{inserted_count} перенесено, {skipped_count} пропущено"
+            )
         elif "telegram_payment_id" not in columns:
             # Старый вариант — просто добавляем колонку
             await conn.execute(text(
                 "ALTER TABLE star_payments ADD COLUMN telegram_payment_id TEXT"
             ))
+
+        # pending_payment_recovery: создаём таблицу восстановления платежей (ТЗ §3)
+        result = await conn.execute(text("PRAGMA table_info(pending_payment_recovery)"))
+        columns = [row[1] for row in result.fetchall()]
+        if not columns:
+            # Таблица не существует — создаём
+            await conn.execute(text("""
+                CREATE TABLE pending_payment_recovery (
+                    id INTEGER PRIMARY KEY,
+                    telegram_charge_id TEXT UNIQUE,
+                    telegram_payment_id TEXT,
+                    user_id BIGINT NOT NULL,
+                    currency TEXT NOT NULL,
+                    total_amount INTEGER NOT NULL,
+                    invoice_payload TEXT,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    recovered_at TIMESTAMP
+                )
+            """))
+            logger.info("Создана таблица pending_payment_recovery")
 
         await conn.commit()
