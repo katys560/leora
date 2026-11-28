@@ -187,6 +187,7 @@ async def cb_boost_check(callback: CallbackQuery, state: FSMContext):
 
         try:
             # aiogram 3.x: snake_case метод
+            # get_user_chat_boosts уже возвращает бусты для user_id — проверяем наличие бустов
             boosts = await bot.get_user_chat_boosts(
                 chat_id=campaign.target_chat_id,
                 user_id=user_id,
@@ -197,7 +198,10 @@ async def cb_boost_check(callback: CallbackQuery, state: FSMContext):
             )
             return
 
-        has_boost = any(boost.booster_user_id == user_id for boost in boosts.boosts)
+        # boosts.boosts — список бустов этого пользователя в этом чате
+        # Пустой список = нет бустов
+        # Ошибка Telegram API уже обработана выше
+        has_boost = bool(boosts.boosts)
 
         if not has_boost:
             await callback.answer(

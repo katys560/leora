@@ -225,8 +225,9 @@ async def cb_confirm_purchase(callback: CallbackQuery, state: FSMContext):
     from states import PurchaseStates
     from aiogram.types import LabeledPrice
     from database import Session
-    from sqlalchemy import select
+    from sqlalchemy import select, and_
     from models import StarPayment
+    from utils import calculate_purchase_cost
     import uuid
 
     data = await state.get_data()
@@ -237,15 +238,13 @@ async def cb_confirm_purchase(callback: CallbackQuery, state: FSMContext):
         await callback.answer(TEXT_BUY_ERROR)
         return
 
+    # Вычисляем calc для нового заказа
     calc = calculate_purchase_cost(leor_amount, rate)
-
-    invoice_title = f"Покупка {leor_amount:,} Leor"
-    invoice_description = f"{calc['total_leor_credited']:,} Leor (включая бонус)"
-    invoice_payload = f"buy:{leor_amount}:{rate}"
 
     # Создаём StarPayment со статусом "pending" ДО выставления счёта (ТЗ §2.3)
     session = Session()
     try:
+        # Ищем существующий pending-заказ для этого пользователя и суммы
         existing = await session.execute(
             select(StarPayment).where(
                 and_(
@@ -258,9 +257,12 @@ async def cb_confirm_purchase(callback: CallbackQuery, state: FSMContext):
         pending = existing.scalar_one_or_none()
 
         if pending:
-            # Повторное нажатие — используем существующий заказ
+            # Повторное нажатие — используем существующий заказ с его параметрами
             payment = pending
+            # Пересчитываем calc из сохранённых rate_at_purchase и leor_amount
+            calc = calculate_purchase_cost(pending.leor_amount, pending.rate_at_purchase)
         else:
+            # Новый заказ
             payment_id = str(uuid.uuid4())[:16]
             payment = StarPayment(
                 user_id=callback.from_user.id,
@@ -282,6 +284,12 @@ async def cb_confirm_purchase(callback: CallbackQuery, state: FSMContext):
     finally:
         await session.close()
 
+    # Параметры счёта соответствуют одной записи заказа
+    invoice_title = f"Покупка {payment.leor_amount:,} Leor"
+    invoice_description = f"{calc['total_leor_credited']:,} Leor (включая бонус)"
+    # Payload содержит уникальный ID заказа (ТЗ §3)
+    invoice_payload = f"buy:{payment.telegram_payment_id}"
+
     from main import bot
     await bot.send_invoice(
         chat_id=callback.message.chat.id,
@@ -293,7 +301,8 @@ async def cb_confirm_purchase(callback: CallbackQuery, state: FSMContext):
     )
     await state.set_state(PurchaseStates.CONFIRMING)
     await state.update_data(
-        leor_amount=leor_amount,
-        rate=rate,
+        leor_amount=payment.leor_amount,
+        rate=payment.rate_at_purchase,
         payment_id=payment.id,
+        telegram_payment_id=payment.telegram_payment_id,
     )

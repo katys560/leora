@@ -1,5 +1,6 @@
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine, AsyncSession
 from sqlalchemy.orm import DeclarativeBase
+import logging
 
 from config import settings
 
@@ -84,10 +85,66 @@ async def init_db():
                 "ALTER TABLE campaigns ADD COLUMN bot_type TEXT"
             ))
 
-        # star_payments: добавляем telegram_payment_id если нет (ТЗ §2.3 — заказ ДО счёта)
+        # star_payments: исправляем telegram_charge_id (nullable) — пересоздание таблицы
+        # (SQLite не поддерживает ALTER COLUMN для изменения NOT NULL)
         result = await conn.execute(text("PRAGMA table_info(star_payments)"))
         columns = [row[1] for row in result.fetchall()]
-        if "telegram_payment_id" not in columns:
+        column_info = {row[1]: {"notnull": row[2], "dflt_value": row[4], "pk": row[5]} for row in result.fetchall()}
+
+        if "telegram_charge_id" in columns and column_info["telegram_charge_id"]["notnull"]:
+            # Таблица существует, но telegram_charge_id имеет NOT NULL — пересоздаём
+            # 1. Запоминаем все существующие записи
+            result = await conn.execute(text("SELECT * FROM star_payments"))
+            existing_rows = result.fetchall()
+            old_row_info = [dict(zip(columns, row)) for row in existing_rows]
+
+            # 2. Удаляем старые внешние ключи и таблицу
+            await conn.execute(text("DROP TABLE IF EXISTS star_payments_old"))
+            await conn.execute(text("ALTER TABLE star_payments RENAME TO star_payments_old"))
+
+            # 3. Создаём новую таблицу с nullable telegram_charge_id
+            await conn.execute(text("""
+                CREATE TABLE star_payments (
+                    id INTEGER PRIMARY KEY,
+                    user_id BIGINT NOT NULL,
+                    leor_amount INTEGER NOT NULL,
+                    rate_at_purchase REAL NOT NULL,
+                    exact_cost REAL NOT NULL,
+                    stars_to_pay INTEGER NOT NULL,
+                    bonus_leor INTEGER NOT NULL,
+                    total_leor_credited INTEGER NOT NULL,
+                    telegram_payment_id TEXT,
+                    telegram_charge_id TEXT UNIQUE,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    paid_at TIMESTAMP
+                )
+            """))
+
+            # 4. Переносим все записи
+            if old_row_info:
+                for row in old_row_info:
+                    # Пропускаем записи, где telegram_charge_id уже есть (чтобы не нарушить unique)
+                    if row.get("telegram_charge_id") is None:
+                        await conn.execute(text("""
+                            INSERT INTO star_payments (
+                                id, user_id, leor_amount, rate_at_purchase,
+                                exact_cost, stars_to_pay, bonus_leor,
+                                total_leor_credited, telegram_payment_id,
+                                telegram_charge_id, status, created_at, paid_at
+                            ) VALUES (:id, :user_id, :leor_amount, :rate_at_purchase,
+                                      :exact_cost, :stars_to_pay, :bonus_leor,
+                                      :total_leor_credited, :telegram_payment_id,
+                                      :telegram_charge_id, :status, :created_at, :paid_at)
+                        """), row)
+
+            # 5. Удаляем старую таблицу
+            await conn.execute(text("DROP TABLE IF EXISTS star_payments_old"))
+
+            logger = logging.getLogger(__name__)
+            logger.info("Миграция star_payments: telegram_charge_id сделан nullable (таблица пересоздана)")
+        elif "telegram_payment_id" not in columns:
+            # Старый вариант — просто добавляем колонку
             await conn.execute(text(
                 "ALTER TABLE star_payments ADD COLUMN telegram_payment_id TEXT"
             ))

@@ -140,7 +140,7 @@ def get_campaign_management_keyboard(
     if not has_executions:
         buttons.append([InlineKeyboardButton(text="Редактировать", callback_data=f"edit_campaign:{campaign_id}")])
     else:
-        buttons.append([InlineKeyboardButton(text="Редактировать ⛔", callback_data=f"edit_campaign:{campaign_id}", disabled=True)])
+        buttons.append([InlineKeyboardButton(text="Редактирование недоступно", callback_data=f"edit_campaign:{campaign_id}")])
     buttons.extend([
         [InlineKeyboardButton(text=pause_text, callback_data=f"pause_campaign:{campaign_id}")],
         [InlineKeyboardButton(text="Удалить", callback_data=f"delete_campaign:{campaign_id}")],

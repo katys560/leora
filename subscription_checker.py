@@ -44,7 +44,7 @@ async def _check_single_control(ctrl: SubscriptionControl, session, bot: Bot) ->
                     chat_id=ctrl.target_chat_id,
                     user_id=ctrl.user_id,
                 )
-                is_valid = any(b.booster_user_id == ctrl.user_id for b in boosts.boosts)
+                is_valid = bool(boosts.boosts)
             else:
                 # Для подписок: проверяем членство в чате
                 member = await bot.get_chat_member(
@@ -107,7 +107,7 @@ async def _check_single_control(ctrl: SubscriptionControl, session, bot: Bot) ->
                     chat_id=ctrl.target_chat_id,
                     user_id=ctrl.user_id,
                 )
-                is_valid = any(b.booster_user_id == ctrl.user_id for b in boosts.boosts)
+                is_valid = bool(boosts.boosts)
             else:
                 member = await bot.get_chat_member(
                     chat_id=ctrl.target_chat_id,

@@ -22,83 +22,73 @@ async def pre_checkout(pre_checkout_query: PreCheckoutQuery, state: FSMContext):
     from sqlalchemy import select, and_
     from models import StarPayment
 
-    # ТЗ §2.3: проверка существования заказа, пользователя, валюты, суммы и статуса
+    # ТЗ §4: проверка по telegram_payment_id из payload
     try:
         session = Session()
         try:
-            user_id = pre_checkout_query.from_user.id
-            # Проверяем, что существует pending-заказ для этого пользователя
+            payload = pre_checkout_query.invoice_payload
+            if not payload.startswith("buy:"):
+                await pre_checkout_query.answer(ok=False, error_message="Неверный формат заказа.")
+                return
+
+            telegram_payment_id = payload.split(":", 1)[1]
+            if not telegram_payment_id:
+                await pre_checkout_query.answer(ok=False, error_message="Неверный формат заказа.")
+                return
+
+            # Ищем ровно один pending-заказ по telegram_payment_id
             result = await session.execute(
                 select(StarPayment).where(
                     and_(
-                        StarPayment.user_id == user_id,
+                        StarPayment.telegram_payment_id == telegram_payment_id,
                         StarPayment.status == "pending",
                     )
                 )
             )
-            pending = result.scalar_one_or_none()
-            if not pending:
-                await pre_checkout_query.answer("Заказ не найден. Оплачено не будет.", error=True)
-                await state.clear()
+            pending_payment = result.scalar_one_or_none()
+
+            if not pending_payment:
+                await pre_checkout_query.answer(ok=False, error_message="Заказ не найден или уже оплачен.")
                 return
 
-            # Проверяем валюту
-            if pending.stars_to_pay != pre_checkout_query.invoice_info.total_amount:
-                await pre_checkout_query.answer("Сумма платежа не соответствует заказу.", error=True)
-                await state.clear()
+            # 1. Проверяем принадлежность
+            if pending_payment.user_id != pre_checkout_query.from_user.id:
+                await pre_checkout_query.answer(ok=False, error_message="Заказ не принадлежит вам.")
                 return
 
-            await pre_checkout_query.answer()
+            # 2. Проверяем валюту
+            if pre_checkout_query.currency != "XTR":
+                await pre_checkout_query.answer(ok=False, error_message="Неверная валюта.")
+                return
+
+            # 3. Сравниваем сумму
+            if pending_payment.stars_to_pay != pre_checkout_query.total_amount:
+                await pre_checkout_query.answer(ok=False, error_message="Сумма не соответствует заказу.")
+                return
+
+            # Всё ОК
+            await pre_checkout_query.answer(ok=True)
         except Exception as e:
-            logger.error(f"pre_checkout validation error: {e}")
-            await pre_checkout_query.answer(error=True)
+            logger.error(f"pre_checkout error: {e}")
+            await pre_checkout_query.answer(ok=False, error_message="Внутренняя ошибка.")
         finally:
             await session.close()
     except Exception:
-        await pre_checkout_query.answer(error=True)
+        await pre_checkout_query.answer(ok=False, error_message="Ошибка проверки.")
 
 
 @router.message(F.successful_payment)
 async def handle_successful_payment(message: TGMessage, state: FSMContext):
     from database import Session
     from sqlalchemy import select, and_
-    from models import User, StarPayment
-    from models import OperationType
-    from utils import update_balance, get_current_rate
-    from states import PurchaseStates
+    from models import User, StarPayment, OperationType
+    from utils import update_balance
 
     payment_info = message.successful_payment
     user_id = message.from_user.id
     charge_id = payment_info.telegram_payment_charge_id
 
-    # --- 1. Безопасная обработка payload (ТЗ §6.3) ---
-    # invoice_payload — уже str в aiogram 3.x
-    payload = payment_info.invoice_payload
-    if not payload.startswith("buy:"):
-        return
-
-    parts = payload.split(":", 2)
-    if len(parts) != 3:
-        logger.error(f"Invalid payment payload: {payload}")
-        return
-
-    try:
-        payload_leor_amount = int(parts[1])
-    except ValueError:
-        logger.error(f"Invalid leor_amount in payload: {payload}")
-        return
-
-    try:
-        payload_rate = float(parts[2])
-    except ValueError:
-        payload_rate = get_current_rate()
-
-    # --- 2. Проверка параметров платежа (ТЗ §6.3) ---
-    if payment_info.currency != "XTR":
-        logger.error(f"Invalid currency: {payment_info.currency}, expected XTR")
-        return
-
-    # Проверка дубликата charge_id ДО начисления
+    # --- 1. Проверка дубликата charge_id ---
     session = Session()
     try:
         existing = await session.execute(
@@ -108,61 +98,74 @@ async def handle_successful_payment(message: TGMessage, state: FSMContext):
             logger.info(f"Duplicate payment charge_id: {charge_id}")
             return
 
-        # --- 3. Находим pending-заказ пользователя по user_id + leor_amount (ТЗ §2.3 пункт 4) ---
+        # --- 2. Получаем telegram_payment_id из payload ---
+        payload = payment_info.invoice_payload
+        if not payload.startswith("buy:"):
+            logger.error(f"Invalid payload prefix: {payload}")
+            return
+
+        telegram_payment_id = payload.split(":", 1)[1]
+        if not telegram_payment_id:
+            logger.error(f"Empty telegram_payment_id in payload: {payload}")
+            return
+
+        # --- 3. Ищем pending-заказ по telegram_payment_id ---
         pending_result = await session.execute(
             select(StarPayment).where(
                 and_(
-                    StarPayment.user_id == user_id,
+                    StarPayment.telegram_payment_id == telegram_payment_id,
                     StarPayment.status == "pending",
-                    StarPayment.leor_amount == payload_leor_amount,
                 )
             )
         )
         pending_payment = pending_result.scalar_one_or_none()
 
         if not pending_payment:
-            logger.error(f"No pending StarPayment found for user {user_id}, leor_amount {payload_leor_amount}")
+            logger.error(f"No pending StarPayment found for telegram_payment_id: {telegram_payment_id}")
             return
 
-        # --- 4. Используем сохранённые параметры заказа, а не payload (ТЗ §2.3 пункт 4) ---
-        leor_amount = pending_payment.leor_amount
-        rate = pending_payment.rate_at_purchase
-        expected_stars = pending_payment.stars_to_pay
-        total_leor = pending_payment.total_leor_credited
-        bonus_leor = pending_payment.bonus_leor
+        # --- 4. Проверяем владельца заказа ---
+        if pending_payment.user_id != user_id:
+            logger.error(f"User {user_id} trying to pay order for user {pending_payment.user_id}")
+            return
 
-        # --- 5. Сверяем фактическую сумму Stars с ожидаемой ---
-        actual_stars = payment_info.total_amount
-        if expected_stars != actual_stars:
+        # --- 5. Проверяем валюту ---
+        if payment_info.currency != "XTR":
+            logger.error(f"Invalid currency: {payment_info.currency}, expected XTR")
+            return
+
+        # --- 6. Сверяем сумму ---
+        if pending_payment.stars_to_pay != payment_info.total_amount:
             logger.error(
                 f"Stars mismatch for payment {pending_payment.id}: "
-                f"expected {expected_stars}, got {actual_stars}"
+                f"expected {pending_payment.stars_to_pay}, got {payment_info.total_amount}"
             )
             return
 
-        # Обновляем статус StarPayment — сохраняем charge_id от Telegram
+        # --- 7. Обновляем StarPayment ---
         pending_payment.telegram_charge_id = charge_id
         pending_payment.status = "paid"
         pending_payment.paid_at = message.date
         await session.flush()
 
-        # --- 6. Начисляем LEOR из сохранённых параметров заказа ---
+        # --- 8. Начисляем LEOR из сохранённых параметров заказа ---
         await update_balance(
-            session, user_id, total_leor,
+            session, user_id, pending_payment.total_leor_credited,
             OperationType.PURCHASE,
             source_key=f"stars:{charge_id}",
             payment_id=pending_payment.id,
         )
+
+        # --- 9. Фиксируем одну транзакцию ---
         await session.commit()
 
-        # Очистка FSM-состояния (clear_state() не существует в aiogram 3.x)
+        # --- 10. Очищаем FSM ---
         await state.clear()
-        await state.set_state(None)
 
         await message.answer(
             TEXT_BUY_CONFIRMED.format(
-                total="{:,}".format(total_leor),
-                bonus="{:,}".format(bonus_leor),
+                total="{:,}".format(pending_payment.total_leor_credited),
+                bonus="{:,}".format(pending_payment.bonus_leor),
             )
         )
     except Exception as e:

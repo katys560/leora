@@ -297,31 +297,53 @@ async def update_balance(
                 # Перемещение между балансами: from -= amount, to += abs(amount)
                 # amount положительный для FREEZE/RESERVE
                 abs_amount = abs(amount)
+
                 if op_type == OperationType.FREEZE:
-                    # FREEZE: не замораживать больше, чем есть на balance
-                    await session.execute(
+                    # FREEZE: списать abs_amount с balance и зачислить на frozen_balance.
+                    # При недостатке balance — ничего не менять, вернуть ошибку.
+                    result = await session.execute(
                         update(User)
-                        .where(User.id == user_id)
-                        .values(**{
-                            _BALANCE_FIELD_MAP[from_field]: _safe_subtract(
-                                _BALANCE_FIELD_MAP[from_field], abs_amount
+                        .where(
+                            and_(
+                                User.id == user_id,
+                                User.balance >= abs_amount,
                             )
-                        })
+                        )
+                        .values(
+                            balance=User.balance - abs_amount,
+                            frozen_balance=User.frozen_balance + abs_amount,
+                        )
                     )
+                    if result.rowcount == 0:
+                        raise ValueError(
+                            f"Недостаточно средств для FREEZE: "
+                            f"требуется {abs_amount}, доступно на balance."
+                        )
+
                 elif op_type == OperationType.RESERVE:
-                    # RESERVE: аналогично FREEZE, не опускаем ниже 0
-                    await session.execute(
+                    # RESERVE: аналогично FREEZE — balance -> reserved_balance
+                    result = await session.execute(
                         update(User)
-                        .where(User.id == user_id)
-                        .values(**{
-                            _BALANCE_FIELD_MAP[from_field]: _safe_subtract(
-                                _BALANCE_FIELD_MAP[from_field], abs_amount
+                        .where(
+                            and_(
+                                User.id == user_id,
+                                User.balance >= abs_amount,
                             )
-                        })
+                        )
+                        .values(
+                            balance=User.balance - abs_amount,
+                            reserved_balance=User.reserved_balance + abs_amount,
+                        )
                     )
+                    if result.rowcount == 0:
+                        raise ValueError(
+                            f"Недостаточно средств для RESERVE: "
+                            f"требуется {abs_amount}, доступно на balance."
+                        )
+
                 else:
                     # UNRESERVE, UNFREEZE — перемещение без защиты от минуса
-                    # (размораживаем/возвращаем то, что было зарезервировано)
+                    # (размораживаем/возвращаем то, что было зарезервировано ранее)
                     await session.execute(
                         update(User)
                         .where(User.id == user_id)
@@ -329,13 +351,13 @@ async def update_balance(
                             **{_BALANCE_FIELD_MAP[from_field]: _BALANCE_FIELD_MAP[from_field] - abs_amount}
                         )
                     )
-                await session.execute(
-                    update(User)
-                    .where(User.id == user_id)
-                    .values(
-                        **{_BALANCE_FIELD_MAP[to_field]: _BALANCE_FIELD_MAP[to_field] + abs_amount}
+                    await session.execute(
+                        update(User)
+                        .where(User.id == user_id)
+                        .values(
+                            **{_BALANCE_FIELD_MAP[to_field]: _BALANCE_FIELD_MAP[to_field] + abs_amount}
+                        )
                     )
-                )
             elif to_field and not from_field:
                 # Только начисление/списание на один баланс
                 await session.execute(
